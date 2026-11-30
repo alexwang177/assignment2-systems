@@ -84,11 +84,11 @@ class ExpertParallelMoE(nn.Module):
         )
 
         # Determine expert ownership from the process-group size.
-        self.expert_map = {}
+        self.expert_id_to_rank = {}
         idx, rank = 0, 0
 
         while idx < self.num_experts:
-            self.expert_map[idx] = rank
+            self.expert_id_to_rank[idx] = rank
             idx += 1
 
             if idx % self.experts_per_rank == 0:
@@ -121,9 +121,37 @@ def dispatch_tokens(
     TODO: flatten tokens, determine expert owner ranks, exchange token counts,
     perform all-to-all, and return enough metadata for ``combine_expert_outputs``.
     """
-    raise NotImplementedError
+    # Flatten
+    original_shape = tokens.shape
+    flat_tokens = tokens.reshape(-1, tokens.shape[-1])                              # [all_tokens, hidden_size]
+    flat_expert_indices = expert_indices.reshape(-1, expert_indices.shape[-1])      # [all_tokens, top_k]
+    flat_routing_weights = routing_weights.reshape(-1, routing_weights.shape[-1])   # [all_tokens, top_k]
 
+    # Determine each expert's owning rank
+    world_size = dist.get_world_size(group)
+    experts_per_rank = num_experts // world_size
+    owners = flat_expert_indices // experts_per_rank # [all_tokens, top_k]
 
+    source_token_indices = torch.arange(
+        flat_tokens.shape[0],
+        device=tokens.device,
+    ).unsqueeze(1).expand_as(flat_expert_indices) # [all_tokens, top_k]
+
+    top_k = flat_expert_indices.shape[1]
+
+    assignment_tokens = (
+        flat_tokens.unsqueeze(1)            # [all_tokens, 1, hidden_size]
+        .expand(-1, top_k, -1)              # [all_tokens, top_k, hidden_size]
+        .reshape(-1, flat_tokens.shape[-1]) # [all_tokens * top_k, hidden_size]
+    ) # one row for each token-expert pair
+
+    assignment_experts = flat_expert_indices.reshape(-1)  # [all_tokens * top_k]
+    assignment_weights = flat_routing_weights.reshape(-1) # [all_tokens * top_k]
+    assignment_owners = owners.reshape(-1)                # [all_tokens * top_k]
+    assignment_sources = source_token_indices.reshape(-1) # [all_tokens * top_k]
+
+    # TODO: sort all assignments by destination rank
+    
 def combine_expert_outputs(
     expert_outputs: torch.Tensor,
     dispatch: DispatchResult,
