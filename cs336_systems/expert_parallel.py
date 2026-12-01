@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch.distributed.nn.functional import all_to_all_single
 from torch import nn
 
 
@@ -210,7 +211,7 @@ def dispatch_tokens(
     # Every rank calls this collective. Each rank sends one count to every
     # rank, so receivers can learn how many rows they will receive.
     received_counts = torch.empty_like(tokens_per_rank)  # [world_size]
-    dist.all_to_all_single(
+    received_counts = all_to_all_single(
         received_counts,
         tokens_per_rank,
         # The count exchange sends exactly one scalar per rank pair.
@@ -233,7 +234,7 @@ def dispatch_tokens(
     # The first argument is this rank's local output buffer. The second is
     # this rank's local input buffer. The collective redistributes the input
     # chunks, but does not create one global buffer on every rank.
-    dist.all_to_all_single(
+    received_tokens = all_to_all_single(
         received_tokens,        # [rows_received, hidden_size]
         assignment_tokens,      # [rows_sent, hidden_size]
         output_split_sizes=output_split_sizes,
@@ -248,7 +249,7 @@ def dispatch_tokens(
         device=assignment_experts.device,
         dtype=assignment_experts.dtype,
     )
-    dist.all_to_all_single(
+    received_experts = all_to_all_single(
         received_experts,
         assignment_experts,
         output_split_sizes=output_split_sizes,
@@ -262,7 +263,7 @@ def dispatch_tokens(
         device=assignment_weights.device,
         dtype=assignment_weights.dtype,
     )
-    dist.all_to_all_single(
+    received_weights = all_to_all_single(
         received_weights,
         assignment_weights,
         output_split_sizes=output_split_sizes,
@@ -276,7 +277,7 @@ def dispatch_tokens(
         device=assignment_token_indices.device,
         dtype=assignment_token_indices.dtype,
     )
-    dist.all_to_all_single(
+    received_token_indices = all_to_all_single(
         received_token_indices,
         assignment_token_indices,
         output_split_sizes=output_split_sizes,
@@ -292,7 +293,7 @@ def dispatch_tokens(
        device=assignment_source_ranks.device,
    )
 
-    dist.all_to_all_single(
+    received_source_ranks = all_to_all_single(
         received_source_ranks,
         assignment_source_ranks,
         output_split_sizes=output_split_sizes,
