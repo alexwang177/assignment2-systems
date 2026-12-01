@@ -97,11 +97,37 @@ class ExpertParallelMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Route ``x`` through distributed experts and preserve its shape."""
         # TODO: compute replicated router logits and top-k expert assignments.
-        # TODO: compute routing weights for the selected experts.
+        router_logits = self.router(x)                 # [..., num_tokens, num_experts]
+        router_probs = torch.softmax(router_logits, dim=-1)    # [..., num_tokens, num_experts]
+        topk_probs, topk_indices = torch.topk(
+            router_probs,
+            k=self.top_k,
+            dim=-1,
+        ) # both are [..., num_tokens, top_k]
+
         # TODO: call dispatch_tokens() with tokens, global expert IDs, and weights.
-        # TODO: map received global expert IDs to local expert indices.
+        dispatch_result = dispatch_tokens(
+            tokens=x,
+            expert_indices=topk_indices,
+            routing_weights=topk_probs,
+            num_experts=self.num_experts,
+            group=self.group
+        )
+
         # TODO: run each local expert on its assigned received tokens.
+        expert_outputs = torch.zeros_like(dispatch_result.tokens) # [received_rows]
+
+        for local_expert_id, local_expert in enumerate(self.local_experts):
+            mask = dispatch_result.local_expert_indices == local_expert_id      # [received_rows]
+
+            selected_tokens = dispatch_result.tokens[mask] # [received_rows, hidden_size]
+            selected_outputs = local_expert(selected_tokens)     # [received_rows, hidden_size]
+
+            expert_outputs[mask] = selected_outputs  # [received_rows, hidden_size]
+
         # TODO: call combine_expert_outputs() to reverse dispatch and combine.
+
+
         # TODO: return the combined output with the same shape as x.
         raise NotImplementedError
 
