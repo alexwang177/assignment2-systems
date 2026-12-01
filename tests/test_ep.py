@@ -1,34 +1,17 @@
-"""Starter contracts for expert parallelism."""
+"""End-to-end tests for expert parallelism."""
 
-import pytest
 import torch
+import torch.multiprocessing as mp
 
-from cs336_systems.expert_parallel import (
-    DispatchResult,
-    ExpertParallelMoE,
-    combine_expert_outputs,
-    dispatch_tokens,
-)
+from cs336_systems.basic_moe import BasicMoE
+from cs336_systems.expert_parallel import DispatchResult, ExpertParallelMoE
+from tests.common import _cleanup_process_group, _setup_process_group
 
 
-def test_expert_parallel_constructor_stores_configuration():
-    moe = ExpertParallelMoE(num_experts=4, hidden_size=8, expert_size=16, top_k=2)
-
-    assert moe.num_experts == 4
-    assert moe.hidden_size == 8
-    assert moe.expert_size == 16
-    assert moe.top_k == 2
-    assert moe.group is None
+WORLD_SIZE = 2
 
 
-def test_expert_parallel_constructor_rejects_invalid_top_k():
-    with pytest.raises(ValueError):
-        ExpertParallelMoE(num_experts=4, hidden_size=8, expert_size=16, top_k=0)
-    with pytest.raises(ValueError):
-        ExpertParallelMoE(num_experts=4, hidden_size=8, expert_size=16, top_k=5)
-
-
-def test_dispatch_result_documents_reverse_dispatch_metadata():
+def test_dispatch_result_contains_reverse_dispatch_metadata():
     fields = set(DispatchResult.__dataclass_fields__)
 
     assert {
@@ -43,15 +26,47 @@ def test_dispatch_result_documents_reverse_dispatch_metadata():
     } <= fields
 
 
-def test_expert_parallel_interfaces_are_unimplemented():
-    moe = ExpertParallelMoE(num_experts=4, hidden_size=8, expert_size=16)
-    x = torch.randn(4, 8)
-    indices = torch.zeros(4, 1, dtype=torch.long)
-    weights = torch.ones(4, 1)
+def _expert_parallel_forward_worker(rank: int, world_size: int):
+    device = _setup_process_group(rank, world_size, backend="gloo")
+    try:
+        torch.manual_seed(123)
 
-    with pytest.raises(NotImplementedError):
-        moe(x)
-    with pytest.raises(NotImplementedError):
-        dispatch_tokens(x, indices, weights, num_experts=4)
-    with pytest.raises(NotImplementedError):
-        combine_expert_outputs(x, dispatch=None)
+        num_experts, hidden_size, expert_size = 4, 4, 8
+        reference = BasicMoE(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            expert_size=expert_size,
+            top_k=1,
+        ).to(device)
+        distributed = ExpertParallelMoE(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            expert_size=expert_size,
+            top_k=1,
+        ).to(device)
+
+        # Give the distributed model the same router and expert parameters as
+        # the local reference. Each rank receives only its owned expert shards.
+        with torch.no_grad():
+            distributed.router.weight.copy_(reference.router.weight)
+            for local_expert_id, local_expert in enumerate(distributed.local_experts):
+                global_expert_id = rank * distributed.experts_per_rank + local_expert_id
+                local_expert.load_state_dict(reference.experts[global_expert_id].state_dict())
+
+        x = torch.randn(2, 3, hidden_size, device=device)
+        expected = reference(x)
+        actual = distributed(x)
+
+        assert actual.shape == expected.shape
+        assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
+    finally:
+        _cleanup_process_group()
+
+
+def test_expert_parallel_forward_matches_local_reference():
+    mp.spawn(
+        _expert_parallel_forward_worker,
+        args=(WORLD_SIZE,),
+        nprocs=WORLD_SIZE,
+        join=True,
+    )

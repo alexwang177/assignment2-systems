@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 
 import torch
 import torch.distributed as dist
@@ -75,12 +76,12 @@ class ExpertParallelMoE(nn.Module):
         self.experts_per_rank = self.num_experts // self.world_size
 
         # Define the replicated router and this rank's local experts.
-        self.router = nn.Linear(self.hidden_size, self.num_experts)
+        self.router = nn.Linear(self.hidden_size, self.num_experts, bias=False)
         self.local_experts = nn.ModuleList(
             nn.Sequential(
-                nn.Linear(self.hidden_size, self.expert_size),
+                nn.Linear(self.hidden_size, self.expert_size, bias=False),
                 nn.GELU(),
-                nn.Linear(self.expert_size, self.hidden_size),
+                nn.Linear(self.expert_size, self.hidden_size, bias=False),
             ) for _ in range(self.experts_per_rank)
         )
 
@@ -127,10 +128,11 @@ class ExpertParallelMoE(nn.Module):
             expert_outputs[mask] = selected_outputs  # [received_rows, hidden_size]
 
         # TODO: call combine_expert_outputs() to reverse dispatch and combine.
-
-
-        # TODO: return the combined output with the same shape as x.
-        raise NotImplementedError
+        return combine_expert_outputs(
+            expert_outputs=expert_outputs,
+            dispatch=dispatch_result,
+            group=self.group,
+        )
 
 
 def dispatch_tokens(
@@ -318,7 +320,7 @@ def dispatch_tokens(
 
 
 def combine_expert_outputs(
-    expert_outputs: torch.Tensor,
+    expert_outputs: torch.Tensor, # [received_rows, hidden_size]
     dispatch: DispatchResult,
     *,
     group=None,
@@ -331,10 +333,93 @@ def combine_expert_outputs(
     input shape.
     """
     # TODO: determine the reverse all-to-all split sizes from dispatch metadata.
+    # input_splits  = rows this rank originally sent to each destination
+    # output_splits = rows this rank received from each source
+
+    reverse_input_split_sizes = list(dispatch.output_splits)
+    # [world_size]: rows this rank sends back to each source rank
+
+    reverse_output_split_sizes = list(dispatch.input_splits)
+    # [world_size]: rows this rank receives back from each destination rank
+
     # TODO: multiply expert_outputs by dispatch.routing_weights.
+    # expert_outputs:                 [received_rows, hidden_size]
+    # dispatch.routing_weights:       [received_rows]
+    # dispatch.routing_weights[..., None]: [received_rows, 1]
+    expert_outputs = expert_outputs * dispatch.routing_weights[..., None]
+    # expert_outputs:                 [received_rows, hidden_size]
+
     # TODO: reverse the token all-to-all so outputs return to source ranks.
+    returned_outputs = expert_outputs.new_empty(
+        (sum(reverse_output_split_sizes), expert_outputs.shape[-1])
+    )
+    # returned_outputs: [rows_returned_to_this_source_rank, hidden_size]
+
+    returned_outputs = all_to_all_single(
+        returned_outputs,  # [rows_returned_to_this_source_rank, hidden_size]
+        expert_outputs,    # [received_rows, hidden_size]
+        output_split_sizes=reverse_output_split_sizes,
+        input_split_sizes=reverse_input_split_sizes,
+        group=group,
+    )
+
     # TODO: reverse the metadata all-to-all if needed for reconstruction.
+    returned_token_indices = torch.empty(
+        sum(reverse_output_split_sizes),
+        device=dispatch.source_token_indices.device,
+        dtype=dispatch.source_token_indices.dtype,
+    )
+    # returned_token_indices: [rows_returned_to_this_source_rank]
+
+    returned_token_indices = all_to_all_single(
+        returned_token_indices,       # [rows_returned_to_this_source_rank]
+        dispatch.source_token_indices,  # [received_rows]
+        output_split_sizes=reverse_output_split_sizes,
+        input_split_sizes=reverse_input_split_sizes,
+        group=group,
+    )
+
     # TODO: scatter-add returned outputs using source_token_indices, because
     # top-k routing can produce multiple outputs for one original token.
+    num_tokens = prod(dispatch.original_shape[:-1])
+    # num_tokens: scalar integer; product of all dimensions except hidden_size
+    # Example: original_shape [batch, sequence, hidden] = [2, 3, 4] → 6
+
+    hidden_size = returned_outputs.shape[-1]
+    # hidden_size: scalar integer; example → 4
+
+    combined_flat = torch.zeros(
+        (num_tokens, hidden_size),
+        dtype=returned_outputs.dtype,
+        device=returned_outputs.device,
+    )
+    # combined_flat: [num_tokens, hidden_size]
+
+    scatter_indices = returned_token_indices.unsqueeze(-1).expand(-1, hidden_size)
+    # returned_token_indices: [rows_returned_to_this_source_rank]
+    # unsqueeze(-1):          [rows_returned_to_this_source_rank, 1]
+    # expand:                 [rows_returned_to_this_source_rank, hidden_size]
+    # Example with hidden_size=3 and returned indices [0, 2]:
+    # scatter_indices = [[0, 0, 0],
+    #                    [2, 2, 2]]
+
+    combined_flat = torch.scatter_add(
+        combined_flat,       # [num_tokens, hidden_size]
+        dim=0,
+        index=scatter_indices,  # [rows_returned_to_this_source_rank, hidden_size]
+        src=returned_outputs,   # [rows_returned_to_this_source_rank, hidden_size]
+    )
+    # combined_flat: [num_tokens, hidden_size]
+    # Example:
+    # returned_outputs = [[10, 20, 30],
+    #                     [ 1,  2,  3]]
+    # scatter_indices  = [[ 0,  0,  0],
+    #                     [ 2,  2,  2]]
+    # Starting from three zero rows, scatter_add produces:
+    # combined_flat = [[10, 20, 30],
+    #                  [ 0,  0,  0],
+    #                  [ 1,  2,  3]]
+    # If two rows have token index 0, both rows are added to combined_flat[0].
+
     # TODO: reshape the combined tensor back to dispatch.original_shape.
-    raise NotImplementedError
+    return combined_flat.reshape(dispatch.original_shape)
