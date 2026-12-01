@@ -96,7 +96,13 @@ class ExpertParallelMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Route ``x`` through distributed experts and preserve its shape."""
-        # TODO: route, dispatch, run local experts, combine, and reshape.
+        # TODO: compute replicated router logits and top-k expert assignments.
+        # TODO: compute routing weights for the selected experts.
+        # TODO: call dispatch_tokens() with tokens, global expert IDs, and weights.
+        # TODO: map received global expert IDs to local expert indices.
+        # TODO: run each local expert on its assigned received tokens.
+        # TODO: call combine_expert_outputs() to reverse dispatch and combine.
+        # TODO: return the combined output with the same shape as x.
         raise NotImplementedError
 
 
@@ -128,6 +134,7 @@ def dispatch_tokens(
     flat_routing_weights = routing_weights.reshape(-1, routing_weights.shape[-1])   # [all_tokens, top_k]
 
     # Determine each expert's owning rank
+    current_rank = dist.get_rank(group)
     world_size = dist.get_world_size(group)
     experts_per_rank = num_experts // world_size
     owners = flat_expert_indices // experts_per_rank # [all_tokens, top_k]
@@ -148,10 +155,141 @@ def dispatch_tokens(
     assignment_experts = flat_expert_indices.reshape(-1)  # [all_tokens * top_k]
     assignment_weights = flat_routing_weights.reshape(-1) # [all_tokens * top_k]
     assignment_owners = owners.reshape(-1)                # [all_tokens * top_k]
-    assignment_sources = source_token_indices.reshape(-1) # [all_tokens * top_k]
+    assignment_token_indices = source_token_indices.reshape(-1) # [all_tokens * top_k]
 
-    # TODO: sort all assignments by destination rank
-    
+    # Sort all assignments by destination rank
+    sort_order = torch.argsort(assignment_owners)
+
+    assignment_tokens = assignment_tokens[sort_order]       # hidden representation for each token-expert pair
+    assignment_experts = assignment_experts[sort_order]     # global expert id for each token-expert pair
+    assignment_weights = assignment_weights[sort_order]     # routing weight for each token-expert pair
+    assignment_owners = assignment_owners[sort_order]       # rank owner for each token-expert pair
+    assignment_token_indices = assignment_token_indices[sort_order] # original token index for each token-expert pair
+
+    assignment_source_ranks = torch.full(
+        (assignment_experts.shape[0],),
+        current_rank,
+        dtype=torch.long,
+        device=assignment_experts.device
+    ) # [all_tokens * top_k]
+
+    # ``tokens_per_rank[r]`` is how many assignment rows *this rank* sends
+    # to destination rank ``r``. It is local information, not a global total.
+    tokens_per_rank = torch.bincount(
+        assignment_owners,
+        minlength=world_size,
+    )  # [world_size]
+    input_split_sizes = tokens_per_rank.tolist()  # rows this rank sends to each rank
+
+    # Every rank calls this collective. Each rank sends one count to every
+    # rank, so receivers can learn how many rows they will receive.
+    received_counts = torch.empty_like(tokens_per_rank)  # [world_size]
+    dist.all_to_all_single(
+        received_counts,
+        tokens_per_rank,
+        # The count exchange sends exactly one scalar per rank pair.
+        output_split_sizes=[1] * world_size,
+        input_split_sizes=[1] * world_size,
+        group=group,
+    )
+
+    # ``received_counts[r]`` is how many rows this rank receives from source
+    # rank ``r``. This is also local information, used to allocate the local
+    # receive buffer for the real token all-to-all.
+    output_split_sizes = received_counts.tolist()  # rows this rank receives from each rank
+
+    # Example: output splits [2, 1] means this rank receives 2 rows from rank
+    # 0 and 1 row from rank 1, so its local receive buffer has 3 rows.
+    received_tokens = assignment_tokens.new_empty(
+        (sum(output_split_sizes), assignment_tokens.shape[-1])
+    )  # [rows_received, hidden_size]
+
+    # The first argument is this rank's local output buffer. The second is
+    # this rank's local input buffer. The collective redistributes the input
+    # chunks, but does not create one global buffer on every rank.
+    dist.all_to_all_single(
+        received_tokens,        # [rows_received, hidden_size]
+        assignment_tokens,      # [rows_sent, hidden_size]
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    # TODO: apply the same all-to-all to assignment_experts so received rows
+    # carry their global expert IDs.
+    received_experts = torch.empty(
+        sum(output_split_sizes),
+        device=assignment_experts.device,
+        dtype=assignment_experts.dtype,
+    )
+    dist.all_to_all_single(
+        received_experts,
+        assignment_experts,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    # TODO: apply the same all-to-all to assignment_weights.
+    received_weights = torch.empty(
+        sum(output_split_sizes),
+        device=assignment_weights.device,
+        dtype=assignment_weights.dtype,
+    )
+    dist.all_to_all_single(
+        received_weights,
+        assignment_weights,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    # TODO: apply the same all-to-all to assignment_token_indices.
+    received_token_indices = torch.empty(
+        sum(output_split_sizes),
+        device=assignment_token_indices.device,
+        dtype=assignment_token_indices.dtype,
+    )
+    dist.all_to_all_single(
+        received_token_indices,
+        assignment_token_indices,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    # TODO: create source_ranks for the received rows so combine knows where
+    # each expert output must be returned.
+    received_source_ranks = torch.empty(
+       sum(output_split_sizes),
+       dtype=assignment_source_ranks.dtype,
+       device=assignment_source_ranks.device,
+   )
+
+    dist.all_to_all_single(
+        received_source_ranks,
+        assignment_source_ranks,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    # TODO: convert received global expert IDs to local expert indices.
+    received_local_experts = received_experts % experts_per_rank
+
+    # TODO: return DispatchResult with received tokens and all metadata.
+    return DispatchResult(
+        tokens=received_tokens,
+        local_expert_indices=received_local_experts,
+        routing_weights=received_weights,
+        source_token_indices=received_token_indices,
+        source_ranks=received_source_ranks,
+        input_splits=tuple(input_split_sizes),
+        output_splits=tuple(output_split_sizes),
+        original_shape=tuple(original_shape),
+    )
+
+
 def combine_expert_outputs(
     expert_outputs: torch.Tensor,
     dispatch: DispatchResult,
@@ -165,4 +303,11 @@ def combine_expert_outputs(
     routing weights, scatter-add top-k contributions, and restore the original
     input shape.
     """
+    # TODO: determine the reverse all-to-all split sizes from dispatch metadata.
+    # TODO: multiply expert_outputs by dispatch.routing_weights.
+    # TODO: reverse the token all-to-all so outputs return to source ranks.
+    # TODO: reverse the metadata all-to-all if needed for reconstruction.
+    # TODO: scatter-add returned outputs using source_token_indices, because
+    # top-k routing can produce multiple outputs for one original token.
+    # TODO: reshape the combined tensor back to dispatch.original_shape.
     raise NotImplementedError
